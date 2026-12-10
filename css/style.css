@@ -114,3 +114,10 @@ button.skip.mine { background: #6b4e16; border-color: #a97b1f; }
 #add-btn { padding: 12px 20px; font-weight: 700; }
 .add-hint { width: 100%; color: #e2c07f; font-size: .88rem; min-height: 0; }
 .add-hint:empty { display: none; }
+
+/* Build 7 — HOLD TOGETHER waiting banner */
+.wait-banner {
+  margin-top: 12px; padding: 12px 14px; border-radius: 12px;
+  background: #23233a; border: 1px solid #5b5bd6; color: #e6e6f2;
+  font-size: .95rem; line-height: 1.45;
+}

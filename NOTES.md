@@ -219,6 +219,45 @@ automated suites (incl. the new iPhone-emulated cue-ios.mjs) could
 not run for this build. Verification = static audit + syntax +
 served-bytes + live boot check. The decisive test is a real iPhone.
 
+## Build 7 — HOLD TOGETHER (2026-12-10, Joshua's call)
+
+His words: the whole purpose is everyone on the same moment,
+together, especially remote on phones — "if everybody has to wait
+on somebody because of an ad, I get it... put up a waiting session
+thing... put the usernames profile up and tell them to skip."
+That picked option 1 from the Oct 29 pair (pause-the-room) with his
+waiting-screen design on top. The home-resolver option stays
+unbuilt, his to call later.
+
+How it works:
+- A member's AdWatch ad-start now also reports {t:'ad'} to the room.
+  The holder keeps the ad ledger (per current track) and, when the
+  room has 2+ people, FREEZES the room clock: {t:'wait', on:true,
+  who:[names]}. Everyone else's player pauses (Player.pausePlayback;
+  the load watchdog now treats room-holds like ads — never an error)
+  and the ⏸ banner names who we're holding for + "hit Skip ⏭ the
+  second it shows". The victim's banner: "You're in an ad — the
+  whole room is holding this moment with you."
+- The freeze is arithmetic, not trust: offsetFor subtracts banked
+  waitMs (carried on the track itself, merged from holder syncs like
+  a second startedAt) plus the ongoing wait. On ad-end the holder
+  banks the elapsed wait into waitMs — and the banked value rides
+  INSIDE the wait-off message too, because a resume computed before
+  the next sync landed would lurch the room forward by the whole
+  wait. Resume = play + one alignment seek to the frozen moment.
+- Syncs carry the wait state, so a mid-wait joiner holds too.
+- Safeguards: solo rooms never wait (build-5 snap-back instead);
+  90s cap per wait (victim falls back to snap-back); a victim who
+  leaves/TTLs out ends the hold (holder prunes the ledger per tick);
+  drift seeks are suspended while holding; track changes reset all
+  wait state.
+PROOF GAP (same as build 6, stated plainly): the sandbox Chromium
+is STILL down (WebGL-policy, since 2026-10-29) — cue-wait.mjs (two
+contexts: ad → hold engages, holder paused, clock frozen, resume
+together with waitMs banked, guest-vanishes release) is written and
+ready but could not run, nor could the regression suites.
+Verification = code review + syntax + served bytes + live boot.
+
 ## Known limits
 
 - Two-phone live proof is Joshua's phones, as with limboverse: this

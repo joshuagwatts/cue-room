@@ -1,4 +1,4 @@
-/* Cue Room player — build 6.
+/* Cue Room player — build 7.
  * One player at a time, driven by the room clock: play(item, offsetSec).
  * Providers: youtube (IFrame API, visible stage), soundcloud (widget API,
  * visible stage), direct-audio / bandcamp / drive (one <video> element —
@@ -8,11 +8,11 @@
  * Load watchdog: if nothing is playing 15s after start, onError fires —
  * a dead track skips itself instead of wedging the room (limbo build 104).
  */
-import { loadYTApi, loadSCApi, isShortSCLink, resolveShortSCLink, driveStreamUrl, driveFallbackUrls } from './providers.js?v=6';
+import { loadYTApi, loadSCApi, isShortSCLink, resolveShortSCLink, driveStreamUrl, driveFallbackUrls } from './providers.js?v=7';
 
 const WATCHDOG_MS = 15000;
 
-/* ---------------- AdWatch (build 6) ----------------
+/* ---------------- AdWatch (build 7) ----------------
  * YouTube and SoundCloud embeds are sealed: no ad events, no ad
  * skipping, no way to see the ad directly. But an ad REPLACES the
  * timeline — the duration flips to the ad's length and the needle
@@ -130,6 +130,11 @@ export class Player {
   dur() { try { return this.impl ? this.impl.dur() : null; } catch (e) { return null; } }
   seekTo(s) { if (this.impl) { try { this.impl.seekTo(s); } catch (e) {} } }
   playPauseResume() { if (this.impl) { try { this.impl.play(); } catch (e) {} } }
+  /* Build 7 (Hold Together): the room pauses as one for an ad break.
+   * setWaiting suspends the load watchdog — a deliberately paused
+   * player is not a stalled one. */
+  pausePlayback() { if (this.impl) { try { this.impl.pause(); } catch (e) {} } }
+  setWaiting(v) { this.waiting = !!v; }
 
   stop() {
     this._clearWatchdog();
@@ -149,8 +154,10 @@ export class Player {
       if (this.currentId !== id) return;
       // An ad is not a stall: pos() is null by design while one plays,
       // and killing the track at 15s is how ads used to skip songs.
-      // Wait the ad out and check again after.
-      if (this.inAd()) { this._armWatchdog(id, retry); return; }
+      // Wait the ad out and check again after. Same for a room hold
+      // (build 7): a player the room paused on purpose must never be
+      // error-skipped for sitting still.
+      if (this.inAd() || this.waiting) { this._armWatchdog(id, retry); return; }
       const p = this.pos();
       const playing = this.kind === 'media' ? !this.els.media.paused : (p != null && p > 0.05);
       if (playing) return;
@@ -282,7 +289,7 @@ export class Player {
           try { if (off > 1) w.seekTo(Math.round(off * 1000)); } catch (e) {}
           try { w.play(); } catch (e) {}
           // Duration is NOT reported straight from the widget anymore
-          // (build 6): if SoundCloud inserts an ad, its length is not
+          // (build 7): if SoundCloud inserts an ad, its length is not
           // the track's. AdWatch adopts + reports via the sampler.
           this._armWatchdog(item.id, () => { try { w.play(); } catch (e) {} });
         });
@@ -298,7 +305,7 @@ export class Player {
         w.bind(window.SC.Widget.Events.PAUSE, () => {
           scPlaying = false;
           // PLAY then a quick PAUSE with the needle never moving = the
-          // audio stream died upstream (limbo build 68). Say so, move on.
+          // audio stream died upstream (limbo build 78). Say so, move on.
           // Build 5: not while an ad is on — an ad boundary can pause.
           if (!watch.inAd && playAt && Date.now() - playAt < 12000 && peakMs < 2000 && this.currentId === item.id) {
             playAt = 0;

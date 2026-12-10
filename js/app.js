@@ -13,16 +13,16 @@
  * canonical queue, broadcasts syncs, inherits the line via handoff
  * when elected, and advances past broken tracks so the room never
  * wedges on a dead link. */
-import { Relay } from './relay.js?v=6';
+import { Relay } from './relay.js?v=7';
 import {
   detectProvider, fallbackTitle, extractUrl, fetchTitle, sniffAudioContentType,
   resolveShortSCLink, resolveSCSet, resolveYTPlaylist, resolveBandcamp,
   driveStreamUrl, swapIdentifySpotify, swapSearchYT, swapMatch, swapJudge,
   swapAuditText, validAdd, validPlay, MAX_QUEUE,
-} from './providers.js?v=6';
-import { Player } from './player.js?v=6';
+} from './providers.js?v=7';
+import { Player } from './player.js?v=7';
 
-const BUILD = 6;
+const BUILD = 7;
 const APP_TAG = 'cueroom_by_holowatts';
 const HELLO_MS = 8000, ROSTER_TTL_MS = 25000, SYNC_MS = 10000, HANDOFF_MS = 2500;
 const ACK_MS = 20000, ACK_RETRIES = 8;
@@ -61,7 +61,7 @@ function joinUrl(code) {
   return location.origin + location.pathname + '?room=' + code + '#room=' + code;
 }
 
-/* Storage reads go through safeGet (build 6): Safari with blocked
+/* Storage reads go through safeGet (build 7): Safari with blocked
  * storage throws on getItem, and an exception at module top would
  * stop the whole app before the landing page even paints. */
 function safeGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
@@ -92,6 +92,13 @@ const S = {
   badReports: new Map(),       // trackId -> Set of reporter cids (build 4)
   badPosAtReport: null,        // holder's own pos when first bad landed
   selfHealFor: null,           // track id we already self-healed once
+  /* Build 7 — HOLD TOGETHER: the room waits out ads as one. */
+  selfInAd: false,             // MY player is in an ad break right now
+  adPeers: new Map(),          // cid -> {name, since} currently in an ad (holder's ledger)
+  waiting: false,              // the room clock is frozen for an ad break
+  waitSince: 0,                // corrected-clock ms when the current wait began
+  waitWho: [],                 // [{cid, name}] the room is holding for (display)
+  waitTrackId: null,           // the wait belongs to this track id only
 };
 
 /* ---------------- dom ---------------- */
@@ -103,6 +110,7 @@ const connLabel = $('conn-label'), peopleLabel = $('people-label'), peopleList =
 const nowTitle = $('now-title'), nowSub = $('now-sub'), nowAudit = $('now-audit');
 const progressFill = $('progress-fill'), timePos = $('time-pos'), timeDur = $('time-dur');
 const skipBtn = $('skip-btn'), skipNote = $('skip-note'), joinMusicBtn = $('join-music-btn');
+const waitBanner = $('wait-banner');
 const queueList = $('queue-list'), queueCount = $('queue-count');
 const addUrlInput = $('add-url'), addHint = $('add-hint'), feedEl = $('feed');
 const sharePanel = $('share-panel'), qrBox = $('qr-box'), shareLinkEl = $('share-link');
@@ -119,7 +127,7 @@ const player = new Player(
     onEnded: () => onPlayerEnded(),
     onError: (msg) => onTrackError(msg),
     onPlaying: () => {
-      // Playback CONFIRMED (build 6): only now is the device unlocked
+      // Playback CONFIRMED (build 7): only now is the device unlocked
       // and the join-music button retired. iOS taught us the tap alone
       // proves nothing — see the click handler.
       S.unlocked = true;
@@ -131,21 +139,13 @@ const player = new Player(
       if (S.now && sec > 0) { S.now.durationMs = Math.round(sec * 1000); renderNow(); }
     },
     onTitle: (t) => { if (S.now) { S.now.title = t; renderNow(); } },
-    onAdChange: (inAd) => {
-      // An ad on YOUR screen only (build 3): the room clock keeps
-      // running for everyone else; you sit the ad out, then ONE clean
-      // seek puts you back exactly on the room — no chasing, no
-      // repeated seeks while the ad plays.
-      if (!S.now) return;
-      if (inAd) feed('An ad is playing on your end — the room keeps going; you\u2019ll snap back in sync when it ends');
-      else { player.seekTo(offsetFor(S.now)); lastSeekAt = Date.now(); }
-    },
+    onAdChange: (inAd) => handleLocalAd(inAd),
   }
 );
 player.setVolume(S.volume);
 /* iOS ignores programmatic volume on media elements (and mostly in
  * the embeds too) — the phone's buttons are the volume there. Don't
- * show a slider that lies: swap it for that note (build 6). */
+ * show a slider that lies: swap it for that note (build 7). */
 if (/iPhone|iPad|iPod/.test(navigator.userAgent) ||
     (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)) {
   const vr = document.querySelector('.vol-row');
@@ -187,7 +187,7 @@ function roomNote(text, broadcast) {
   if (broadcast && S.relay) S.relay.publish({ t: 'note', cid: myCid, name: myName, text });
 }
 
-/* ---------------- persistence (per room, like limbo build 60) ---------------- */
+/* ---------------- persistence (per room, like limbo build 70) ---------------- */
 
 function persistKey() { return 'cueroom-line-' + S.room; }
 function persist() {
@@ -234,6 +234,164 @@ function resetSkew(senderAt) { skewSamples = []; noteSkew(senderAt); }
 function clockSkew() { return skewSamples.length ? Math.max(...skewSamples) : 0; }
 function correctedNow() { return Date.now() + clockSkew(); }
 
+/* ---------------- HOLD TOGETHER (build 7) ----------------
+ * Joshua's words: the whole point is everyone on the same moment,
+ * together — "if everybody has to wait on somebody because of an ad,
+ * I get it." So an ad no longer exiles one listener while the room
+ * plays on (builds 3–5). Now the ad is a room event:
+ *   - the victim's client reports it ({t:'ad'});
+ *   - the holder freezes the room clock (the wait is banked into the
+ *     track's waitMs, so offsetFor stops for everyone at once);
+ *   - everyone else's player pauses and the waiting banner names who
+ *     we're holding for — with the nudge to hit Skip the second the
+ *     ad allows it;
+ *   - when the last ad ends, the holder banks the wait and the whole
+ *     room resumes from the same frozen moment, together.
+ * Safeguards: solo rooms never wait (nobody to hold for); a wait caps
+ * at MAX_WAIT_MS so a stuck or backgrounded phone can't hostage the
+ * room (the victim then falls back to the build-5 snap-back); if the
+ * victim leaves, the wait ends with them. */
+const MAX_WAIT_MS = 90000;
+
+function handleLocalAd(inAd) {
+  if (!S.now) { S.selfInAd = false; return; }
+  if (inAd === S.selfInAd) return;
+  S.selfInAd = inAd;
+  send({ t: 'ad', on: inAd, id: S.now.id });
+  if (S.iAmHolder) holderNoteAd(myCid, myName, inAd, S.now.id);
+  if (inAd) {
+    feed(S.roster.size
+      ? 'An ad hit you — the room is holding the moment with you. Hit Skip the second it shows ⏭'
+      : 'An ad is playing on your end — you\u2019ll snap back in sync when it ends');
+  } else {
+    // Ad over: if the room isn't holding for anyone else, one clean
+    // seek lands me exactly on the (possibly just-resumed) room.
+    if (!S.waiting) { player.seekTo(offsetFor(S.now)); lastSeekAt = Date.now(); }
+  }
+  renderWait();
+}
+
+/* Holder's ledger of who's in an ad on the current track. */
+function holderNoteAd(cid, name, on, trackId) {
+  if (!S.iAmHolder || !S.now || trackId !== S.now.id) return;
+  if (on) S.adPeers.set(cid, { name: String(name || 'a friend').slice(0, 24), since: Date.now() });
+  else S.adPeers.delete(cid);
+  evaluateWait();
+}
+
+function handlePeerAd(obj) {
+  notePeer(obj.cid, obj.name);
+  if (!S.now || obj.id !== S.now.id) return;
+  if (S.iAmHolder) holderNoteAd(obj.cid, obj.name, !!obj.on, obj.id);
+}
+
+function evaluateWait() {
+  if (!S.iAmHolder || !S.now) return;
+  // Nobody waits alone: a solo room keeps the build-5 behavior.
+  const roomHasOthers = S.roster.size > 0;
+  if (!S.waiting && roomHasOthers && S.adPeers.size > 0) startWait();
+  else if (S.waiting && S.adPeers.size === 0) endWait('ad over');
+}
+
+function startWait() {
+  S.waiting = true;
+  S.waitSince = correctedNow();
+  S.waitTrackId = S.now.id;
+  S.waitWho = [...S.adPeers.entries()].map(([cid, r]) => ({ cid, name: r.name }));
+  player.setWaiting(true);
+  if (!S.selfInAd) player.pausePlayback();
+  send({ t: 'wait', on: true, id: S.now.id, since: S.waitSince, who: S.waitWho });
+  feed('⏸ Holding the moment — waiting on ' + S.waitWho.map((w) => w.name).join(', ') + ' (ad break). We resume together.');
+  renderWait();
+}
+
+function endWait(reason) {
+  if (!S.waiting) return;
+  const banked = Math.max(0, correctedNow() - S.waitSince);
+  if (S.now && S.waitTrackId === S.now.id) S.now.waitMs = (S.now.waitMs || 0) + banked;
+  S.waiting = false;
+  S.waitSince = 0;
+  S.waitWho = [];
+  S.waitTrackId = null;
+  player.setWaiting(false);
+  // The banked waitMs rides IN this message: if resume math ran on a
+  // not-yet-synced clock, the room would lurch forward by the whole
+  // wait. (The sync that follows carries it too, as the steady state.)
+  send({ t: 'wait', on: false, id: S.now ? S.now.id : null, waitMs: S.now ? (S.now.waitMs || 0) : 0 });
+  if (S.iAmHolder) broadcastSync(); // carries the banked waitMs to everyone
+  resumeLocalPlayback();
+  feed(reason === 'cap'
+    ? '▶ Waited long enough — rolling on together. Anyone still in an ad snaps back in when it ends.'
+    : '▶ Everyone\u2019s back — resuming together.');
+  renderWait();
+  persist();
+}
+
+/* A peer holder's wait state, applied locally. */
+function applyWait(obj) {
+  if (!S.now || obj.id !== S.now.id) return;
+  if (obj.on) {
+    if (!S.waiting) {
+      S.waiting = true;
+      S.waitSince = typeof obj.since === 'number' ? obj.since : correctedNow();
+      S.waitTrackId = S.now.id;
+      player.setWaiting(true);
+      if (!S.selfInAd) player.pausePlayback();
+    }
+    S.waitWho = Array.isArray(obj.who) ? obj.who : [];
+    renderWait();
+  } else if (S.waiting) {
+    if (typeof obj.waitMs === 'number' && S.now) S.now.waitMs = obj.waitMs;
+    S.waiting = false;
+    S.waitSince = 0;
+    S.waitWho = [];
+    S.waitTrackId = null;
+    player.setWaiting(false);
+    resumeLocalPlayback();
+    renderWait();
+  }
+}
+
+function resumeLocalPlayback() {
+  if (!S.now || S.selfInAd) return; // the ad victim's embed resumes itself
+  player.playPauseResume();
+  // Land exactly on the room moment, once — the drift loop's
+  // cooldown would otherwise leave a ragged few seconds.
+  const expected = offsetFor(S.now);
+  const pos = player.pos();
+  if (pos != null && Math.abs(pos - expected) > DRIFT_TOLERANCE) {
+    player.seekTo(expected);
+    lastSeekAt = Date.now();
+  }
+}
+
+function resetWaitState() {
+  S.adPeers.clear();
+  S.selfInAd = false;
+  if (S.waiting && S.iAmHolder) send({ t: 'wait', on: false, id: null });
+  S.waiting = false;
+  S.waitSince = 0;
+  S.waitWho = [];
+  S.waitTrackId = null;
+  player.setWaiting(false);
+  renderWait();
+}
+
+function renderWait() {
+  if (!waitBanner) return;
+  if (!S.waiting || !S.now) { waitBanner.style.display = 'none'; return; }
+  const secs = Math.max(0, Math.round((correctedNow() - S.waitSince) / 1000));
+  waitBanner.style.display = '';
+  if (S.selfInAd) {
+    waitBanner.innerHTML = '📺 <b>You\u2019re in an ad</b> — hit <b>Skip ⏭</b> the second it appears. ' +
+      'The whole room is holding this moment with you (' + secs + 's).';
+  } else {
+    const names = S.waitWho.map((w) => escapeHtml(w.name)).join(', ') || 'a friend';
+    waitBanner.innerHTML = '⏸ <b>Holding the moment</b> — waiting on <b>' + names + '</b> to get through an ad (' + secs + 's). ' +
+      'Nudge them: hit <b>Skip ⏭</b> the second it shows! We all press play together.';
+  }
+}
+
 function startRoom(code) {
   S.room = code;
   restore();
@@ -277,6 +435,8 @@ function handleMessage(obj) {
     case 'skipVote': handleSkipVote(obj); break;
     case 'ended': handlePeerEnded(obj); break;
     case 'bad': handlePeerBad(obj); break;
+    case 'ad': handlePeerAd(obj); break;
+    case 'wait': if (obj.cid === S.holderCid) applyWait(obj); break;
     case 'title': handleTitle(obj); break;
     case 'note': feed(String(obj.text || '').slice(0, 200)); break;
     case 'stateReq': handleStateReq(obj); break;
@@ -374,7 +534,13 @@ function startHellos() {
 function broadcastSync() {
   if (!S.iAmHolder || S.holderCatchingUp) return;
   S.syncRev++;
-  send({ t: 'sync', rev: S.syncRev, at: Date.now(), queue: S.queue.slice(0, MAX_QUEUE), now: S.now });
+  send({
+    t: 'sync', rev: S.syncRev, at: Date.now(), queue: S.queue.slice(0, MAX_QUEUE), now: S.now,
+    // Build 7: a member joining mid-wait must hold too.
+    wait: S.waiting && S.now
+      ? { on: true, id: S.now.id, since: S.waitSince, who: S.waitWho }
+      : { on: false },
+  });
   persist();
 }
 function handleSync(obj) {
@@ -400,9 +566,18 @@ function handleSync(obj) {
   }
   if (dn && validPlay(dn) && !dn.stopped) {
     if (!S.now || S.now.id !== dn.id) { resetSkew(obj.at); adoptPlay(dn, obj.cid); }
-    else if (obj.cid === S.nowOriginCid) noteSkew(obj.at);
+    else {
+      // Same track: the holder's banked waitMs is canonical — without
+      // merging it, my clock would run ahead by every wait (build 7).
+      if (typeof dn.waitMs === 'number' && dn.waitMs !== (S.now.waitMs || 0)) S.now.waitMs = dn.waitMs;
+      if (obj.cid === S.nowOriginCid) noteSkew(obj.at);
+    }
   } else if (dn && dn.stopped && S.now && (dn.startedAt || 0) >= S.nowStartedAt) {
     stopPlayback();
+  }
+  if (obj.wait && S.now) {
+    if (obj.wait.on) applyWait({ on: true, id: obj.wait.id, since: obj.wait.since, who: obj.wait.who });
+    else if (S.waiting && !S.iAmHolder) applyWait({ on: false, id: S.now.id });
   }
   persist();
   renderAll();
@@ -426,7 +601,10 @@ function handleState(obj) {
   const q = (Array.isArray(obj.queue) ? obj.queue : []).filter(validAdd);
   if (obj.now && validPlay(obj.now) && !obj.now.stopped) {
     if (!S.now || S.now.id !== obj.now.id) { resetSkew(obj.at); adoptPlay(obj.now, obj.cid); }
-    else if (obj.cid === S.nowOriginCid) noteSkew(obj.at);
+    else {
+      if (typeof obj.now.waitMs === 'number' && obj.now.waitMs !== (S.now.waitMs || 0)) S.now.waitMs = obj.now.waitMs;
+      if (obj.cid === S.nowOriginCid) noteSkew(obj.at);
+    }
   }
   if (q.length && !S.queue.length) { S.queue = q; sortQueue(); }
   S.lastKnown = { queue: q, now: obj.now || null, at: obj.at || Date.now() };
@@ -511,7 +689,16 @@ async function enrichTitle(t) {
 
 /* ---------------- playback / room clock ---------------- */
 
-function offsetFor(now) { const n = correctedNow(); return Math.max(0, (n - (now ? now.startedAt : n)) / 1000); }
+function offsetFor(now) {
+  if (!now) return 0;
+  const n = correctedNow();
+  // Build 7: time the room spent holding for ads is not track time —
+  // banked waits live on the track (waitMs); the ongoing wait freezes
+  // the clock at the moment it began.
+  let wait = now.waitMs || 0;
+  if (S.waiting && S.waitTrackId === now.id && S.waitSince) wait += Math.max(0, n - S.waitSince);
+  return Math.max(0, (n - now.startedAt - wait) / 1000);
+}
 
 function advance() {
   const next = S.queue.shift() || null;
@@ -529,6 +716,7 @@ function advance() {
   return play;
 }
 function adoptPlay(play, originCid) {
+  resetWaitState();
   S.now = { ...play };
   S.nowStartedAt = play.startedAt;
   S.adoptedAt = Date.now();
@@ -547,6 +735,7 @@ function adoptPlay(play, originCid) {
   updateJoinMusic();
 }
 function stopPlayback() {
+  resetWaitState();
   S.now = null; S.nowStartedAt = 0;
   S.skipVotes = new Map();
   S.badReports = new Map();
@@ -709,6 +898,22 @@ skipBtn.addEventListener('click', voteSkip);
 function tick() {
   if (!S.room) return;
   const now = Date.now();
+  // Build 7 wait maintenance (holder): a victim who left the room
+  // ends their hold; any wait caps out so one stuck phone can't
+  // hostage the room.
+  if (S.iAmHolder && S.now) {
+    for (const cid of [...S.adPeers.keys()]) {
+      if (cid !== myCid && !S.roster.has(cid)) S.adPeers.delete(cid);
+    }
+    if (S.waiting) {
+      S.waitWho = [...S.adPeers.entries()].map(([cid, r]) => ({ cid, name: r.name }));
+      if (!S.adPeers.size) endWait('ad over');
+      else if (now - (S.waitSince - clockSkew()) > MAX_WAIT_MS) endWait('cap');
+    } else {
+      evaluateWait();
+    }
+  }
+  if (S.waiting) renderWait();
   // tombstone sweep
   for (const [id, at] of S.removedIds) if (now - at > 300000) S.removedIds.delete(id);
   // pending-ack retries (holder hasn't confirmed my add yet)
@@ -777,7 +982,7 @@ function progressLoop() {
     // the next check catches it then.
     const bufEnd = player.bufferedEnd();
     const seekWouldThrash = bufEnd != null && expected > bufEnd - 0.25;
-    if (!stalled && !seekWouldThrash && expected > 2 && Math.abs(pos - expected) > DRIFT_TOLERANCE &&
+    if (!S.waiting && !stalled && !seekWouldThrash && expected > 2 && Math.abs(pos - expected) > DRIFT_TOLERANCE &&
         nowMs - lastSeekAt > SEEK_COOLDOWN) {
       lastSeekAt = nowMs;
       player.seekTo(expected);
@@ -1248,4 +1453,13 @@ window.__cue = {
   seekTo: (s) => player.seekTo(s),
   expected: () => (S.now ? offsetFor(S.now) : null),
   skew: () => clockSkew(),
+  /* build 7: drive the ad path exactly as the player's AdWatch does */
+  simAd: (on) => handleLocalAd(!!on),
+  waitState: () => ({
+    waiting: S.waiting, selfInAd: S.selfInAd,
+    who: S.waitWho.map((w) => w.name),
+    waitMs: S.now ? (S.now.waitMs || 0) : 0,
+    banner: waitBanner ? waitBanner.style.display !== 'none' : false,
+    mediaPaused: (() => { const m = document.querySelector('#stage-media'); return m ? m.paused : null; })(),
+  }),
 };
